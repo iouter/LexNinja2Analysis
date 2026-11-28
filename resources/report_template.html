@@ -94,6 +94,14 @@
         <label>多人:
             <select id="filter_multi"><option value="">全部</option><option value="true">开</option><option value="false">关</option></select>
         </label>
+        <label>模式:
+            <select id="filter_mode">
+                <option value="">全部</option>
+                <option value="standard" selected>标准</option>
+                <option value="blitz">极速</option>
+                <option value="dread">恐惧</option>
+            </select>
+        </label>
         <label>模组修改:
             <select id="filter_modded"><option value="">全部</option><option value="true">是</option><option value="false">否</option></select>
         </label>
@@ -247,6 +255,7 @@
         const timeMin = parseFloat(document.getElementById('filter_time_min').value) || 0;
         const timeMax = parseFloat(document.getElementById('filter_time_max').value) || Infinity;
         const multi = document.getElementById('filter_multi').value;
+        const mode = document.getElementById('filter_mode').value;
         const modded = document.getElementById('filter_modded').value;
 
         return data.filter(r => {
@@ -256,6 +265,7 @@
             if (r.run_ascension < ascMin || r.run_ascension > ascMax) return false;
             if (r.run_time_seconds < timeMin || r.run_time_seconds > timeMax) return false;
             if (multi !== '' && String(r.is_multiplayer) !== multi) return false;
+            if (mode !== '' && (r.game_mode || 'standard') !== mode) return false;
             if (modded !== '' && String(r.is_possible_modded) !== modded) return false;
             return true;
         });

@@ -1,14 +1,29 @@
 import copy
-from src.utils import GAME_ITEMS, get_card, is_valid_acts, extract_lexninja2_version
+import logging
+import re
+
+from src.utils import extract_lexninja2_version, parse_version
 
 class RunDataCompressor:
+    # 记录哪些模式；其余（Daily/None/未知）仍然丢弃
+    GAME_MODES = {
+        "Standard": "standard",
+        "Blitz": "blitz",
+        "Dread": "dread",
+    }
+
+    # 3.1.1 起同一份 Mod 同时支持 0.111 与 0.114。以后新增支持的游戏分支，往这个元组里加前缀即可。
+    DUAL_SUPPORT_SINCE = (3, 1, 1)
+    DUAL_SUPPORT_GAME_VERSIONS = ("0.111.", "0.114.")
+
+    # (Mod 版本列表, 允许的游戏版本前缀, 是否精确匹配)；自上而下先匹配先得
     VERSION_RULES = [
-        (["3.0.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4", "3.0.5", "3.0.6", "3.0.7", "3.0.8", "3.0.9", "3.0.10", "3.0.11"], "0.107.1", True),
-        (["3.0.4-beta"], "0.108.", False),
-        (["3.0.5-beta", "3.0.6-beta"], "0.109.", False),
-        (["3.0.7-beta"], "0.110.", False),
-        (["3.0.8-beta", "3.0.9-beta", "3.0.10-beta", "3.0.11-beta"], "0.111.", False),
-        (["3.1.0-beta", "0.113.", False])
+        (["3.0.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4", "3.0.5", "3.0.6", "3.0.7", "3.0.8", "3.0.9", "3.0.10", "3.0.11"], ["0.107.1"], True),
+        (["3.0.4-beta"], ["0.108."], False),
+        (["3.0.5-beta", "3.0.6-beta"], ["0.109."], False),
+        (["3.0.7-beta"], ["0.110."], False),
+        (["3.0.8-beta", "3.0.9-beta", "3.0.10-beta", "3.0.11-beta"], ["0.111."], False),
+        (["3.1.0-beta"], ["0.113."], False),
     ]
 
     def __init__(self, raw_data: dict):
@@ -33,8 +48,26 @@ class RunDataCompressor:
 
     @staticmethod
     def _is_valid_lexninja2_version(version: str) -> bool:
-        import re
         return bool(re.match(r'^(\d+)\.(\d+)\.(\d+)(?:-beta)?$', version))
+
+    @staticmethod
+    def _game_version_matches(game_version: str, accepted: tuple[str, ...], exact: bool) -> bool:
+        if exact:
+            return game_version in accepted
+        return any(game_version.startswith(prefix) for prefix in accepted)
+
+    @classmethod
+    def _is_supported_pair(cls, lexninja2_version: str, game_version: str) -> bool:
+        for mod_versions, game_versions, exact in cls.VERSION_RULES:
+            if lexninja2_version in mod_versions:
+                return cls._game_version_matches(game_version, game_versions, exact)
+        parsed = parse_version(lexninja2_version)
+        if parsed is not None and parsed >= cls.DUAL_SUPPORT_SINCE:
+            return cls._game_version_matches(
+                game_version, cls.DUAL_SUPPORT_GAME_VERSIONS, exact=False
+            )
+        # 不在规则表里的版本不做限制
+        return True
 
     @staticmethod
     def _del_dict_keys(d: dict, keys: list[str]):
@@ -42,18 +75,15 @@ class RunDataCompressor:
             if key in d:
                 del d[key]
 
+    def _game_mode(self) -> str | None:
+        return self.GAME_MODES.get(self.raw_data.get("run_game_mode", ""))
+
     def _is_version_match(self) -> bool:
         game_version = self.raw_data.get("game_version", "")
         lexninja2_version = extract_lexninja2_version(self._get_lexninja_context().get("version", ""))
         if not self._is_valid_lexninja2_version(lexninja2_version):
             return False
-        for versions, target, exact_match in self.VERSION_RULES:
-            if lexninja2_version in versions:
-                if exact_match:
-                    return game_version == target
-                else:
-                    return game_version.startswith(target)
-        return True
+        return self._is_supported_pair(lexninja2_version, game_version)
 
     def _compress(self):
         run_history = self._get_run_history()
@@ -63,6 +93,7 @@ class RunDataCompressor:
         self._extract_lexninja2_field("version", extract_lexninja2_version)
         self._extract_lexninja2_field("is_challenge_mode")
         self._copy_raw_field("run_game_mode")
+        self.compressed_data["game_mode"] = self._game_mode()
         self._copy_raw_field("run_ascension")
         self._copy_raw_field("run_character_ids")
         self._copy_raw_field("run_player_count")
@@ -108,10 +139,10 @@ class RunDataCompressor:
         if "LexNinja2" not in private:
             return True
 
-        # 正常检查
+        # 正常检查；标准/极速/恐惧三种模式都保留
         return (
             self._get_lexninja_context()["is_dirty_data"]
-            or self.raw_data["run_game_mode"] != "Standard"
+            or self._game_mode() is None
             or not self._is_version_match()
         )
 
@@ -136,7 +167,5 @@ def compress_run(raw_data: dict) -> dict | None:
         compressor = RunDataCompressor(raw_data)
         return compressor.compressed_data
     except Exception as e:
-        # 记录日志（使用 logging 或 print）
-        import logging
         logging.warning(f"压缩失败，跳过该条数据: {e}")
         return None
