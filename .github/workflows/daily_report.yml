@@ -109,3 +109,13 @@ jobs:
         with:
           name: 蕾忍2数据分析报告
           path: report.html
+
+      # 缓存是唯一的数据库副本，误删/过期就只剩 PostHog 保留期内的数据了，这里额外留一份 artifact
+      - name: 备份数据库
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-db-${{ steps.date.outputs.date }}
+          path: data.db
+          retention-days: 90
+          if-no-files-found: warn

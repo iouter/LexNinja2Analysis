@@ -2,13 +2,39 @@ import requests
 import time
 import logging
 import json
-from typing import Optional, List, Dict
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Optional, List, Dict, Iterator, Tuple
 from src.compress import compress_run
-from src.db import insert_run, init_db
+from src.db import insert_run, init_db, get_run_count
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-def fetch_events(api_key: str, project_id: str, limit: int = 1000, offset: int = 0, retries: int = 3) -> List[Dict]:
+# /events/ 默认只返回最近 24 小时，必须显式传 after/before，否则每次只能拿到当天的数据
+FETCH_WINDOW_DAYS = int(os.environ.get("FETCH_WINDOW_DAYS", "7"))
+FETCH_LOOKBACK_DAYS = int(os.environ.get("FETCH_LOOKBACK_DAYS", "400"))
+# 增量运行时，连续这么多个窗口都没有新数据就认为已追平；空库或 FETCH_FULL=1 时会扫满整个回溯范围
+MAX_IDLE_WINDOWS = 3
+
+def _iso(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def iter_time_windows(
+    until: datetime, lookback_days: int, window_days: int
+) -> Iterator[Tuple[datetime, datetime]]:
+    """按时间窗口切分 [until - lookback_days, until)，由旧到新。"""
+    if window_days <= 0:
+        raise ValueError("window_days must be positive")
+    start = until - timedelta(days=lookback_days)
+    cursor = start
+    while cursor < until:
+        nxt = min(cursor + timedelta(days=window_days), until)
+        yield cursor, nxt
+        cursor = nxt
+
+def fetch_events(api_key: str, project_id: str, limit: int = 1000, offset: int = 0,
+                 after: Optional[str] = None, before: Optional[str] = None,
+                 retries: int = 3) -> List[Dict]:
     url = f"https://us.posthog.com/api/projects/{project_id}/events/"
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -20,17 +46,19 @@ def fetch_events(api_key: str, project_id: str, limit: int = 1000, offset: int =
         "limit": limit,
         "offset": offset
     }
+    if after:
+        params["after"] = after
+    if before:
+        params["before"] = before
 
     for attempt in range(1, retries + 1):
         try:
-            logging.info(f"正在请求 offset={offset}, limit={limit} (尝试 {attempt}/{retries})")
+            logging.debug(f"请求 offset={offset}, limit={limit}, after={after}, before={before} (尝试 {attempt}/{retries})")
             response = requests.get(url, headers=headers, params=params, timeout=60)
             response.encoding = 'utf-8'
             response.raise_for_status()
             data = response.json()
-            results = data.get('results', [])
-            logging.info(f"获取到 {len(results)} 条事件")
-            return results
+            return data.get('results', [])
         except requests.exceptions.Timeout:
             logging.warning(f"请求超时 (尝试 {attempt}/{retries})")
             if attempt == retries:
@@ -114,61 +142,108 @@ def extract_raw_run_data(event: Dict) -> Optional[Dict]:
     return raw_data
 
 
-def fetch_new_runs(db_path: str, api_key: str, project_id: str, max_fetch: Optional[int] = None) -> int:
+def _ingest_events(conn, events: List[Dict]) -> int:
+    """把一页事件写库，返回新增条数。"""
+    inserted_count = 0
+    for ev in events:
+        event_id = ev.get('id')
+        if not event_id:
+            logging.warning("事件缺少 id，跳过")
+            continue
+
+        raw_data = extract_raw_run_data(ev)
+        if raw_data is None:
+            continue
+
+        compressed = compress_run(raw_data)
+        if compressed is None:
+            continue
+
+        if insert_run(conn, event_id, compressed):
+            inserted_count += 1
+    return inserted_count
+
+
+def fetch_new_runs(db_path: str, api_key: str, project_id: str, max_fetch: Optional[int] = None,
+                   lookback_days: Optional[int] = None, window_days: Optional[int] = None) -> int:
+    """
+    按时间窗口从 PostHog 拉取对局。
+
+    只请求 /events/ 而不带 after 时，接口默认只返回最近 24 小时；因此这里显式分窗口拉取：
+    空库（或 FETCH_FULL=1）会扫满整个回溯区间，用于补历史；平时增量运行则遇到连续几个
+    没有新数据的窗口就停，避免每次都翻几百个窗口。
+    """
+    lookback_days = FETCH_LOOKBACK_DAYS if lookback_days is None else lookback_days
+    window_days = FETCH_WINDOW_DAYS if window_days is None else window_days
+
     conn = init_db(db_path)
-    offset = 0
     total_fetched = 0
     new_count = 0
 
-    while max_fetch is None or total_fetched < max_fetch:
-        limit = 1000
-        if max_fetch is not None:
-            limit = min(1000, max_fetch - total_fetched)
+    existing = get_run_count(conn)
+    scan_all = existing == 0 or os.environ.get("FETCH_FULL") == "1"
 
-        try:
-            events = fetch_events(api_key, project_id, limit=limit, offset=offset)
-        except Exception as e:
-            logging.error(f"获取事件失败: {e}")
-            break
+    now = datetime.now(timezone.utc)
+    windows = list(iter_time_windows(now, lookback_days, window_days))
+    logging.info(
+        f"数据库现有 {existing} 条；回溯 {lookback_days} 天，按 {window_days} 天切分为 {len(windows)} 个窗口"
+        f"{'（全量扫描）' if scan_all else '（增量：连续无新数据即停）'}"
+    )
 
-        if not events:
-            logging.info("API 返回空列表，停止拉取")
-            break
+    idle_windows = 0
+    try:
+        for after_dt, before_dt in reversed(windows):
+            window_new = 0
+            window_fetched = 0
+            offset = 0
 
-        inserted_this_page = 0
-        for ev in events:
-            event_id = ev.get('id')
-            if not event_id:
-                logging.warning("事件缺少 id，跳过")
-                continue
+            while True:
+                remaining = None if max_fetch is None else max_fetch - total_fetched
+                if remaining is not None and remaining <= 0:
+                    break
+                limit = 1000 if remaining is None else min(1000, remaining)
 
-            raw_data = extract_raw_run_data(ev)
-            if raw_data is None:
-                continue
+                try:
+                    events = fetch_events(
+                        api_key, project_id,
+                        limit=limit, offset=offset,
+                        after=_iso(after_dt), before=_iso(before_dt),
+                    )
+                except Exception as e:
+                    logging.error(f"获取事件失败（{_iso(after_dt)} ~ {_iso(before_dt)}）: {e}")
+                    events = []
 
-            compressed = compress_run(raw_data)
-            if compressed is None:
-                continue
+                if not events:
+                    break
 
-            inserted = insert_run(conn, event_id, compressed)
-            if inserted:
-                new_count += 1
-                inserted_this_page += 1
+                window_fetched += len(events)
+                window_new += _ingest_events(conn, events)
+                total_fetched += len(events)
 
-        total_fetched += len(events)
-        offset += len(events)
+                if len(events) < limit:
+                    break
+                offset += len(events)
+                time.sleep(0.5)
 
-        logging.info(f"本页处理: 事件 {len(events)}，新增 {inserted_this_page}，累计新增 {new_count}")
+            new_count += window_new
+            if window_fetched:
+                logging.info(
+                    f"窗口 {_iso(after_dt)[:10]} ~ {_iso(before_dt)[:10]}: "
+                    f"事件 {window_fetched}，新增 {window_new}"
+                )
 
-        if inserted_this_page == 0 and offset > 0:
-            logging.info("本页无新数据，已追平历史记录，停止拉取")
-            break
+            if window_new == 0:
+                idle_windows += 1
+                if not scan_all and idle_windows >= MAX_IDLE_WINDOWS:
+                    logging.info(f"连续 {idle_windows} 个窗口无新数据，已追平历史记录，停止拉取")
+                    break
+            else:
+                idle_windows = 0
 
-        if len(events) < 1000:
-            logging.info("已到达最后一页")
-            break
+            if max_fetch is not None and total_fetched >= max_fetch:
+                break
+    finally:
+        conn.close()
 
-        time.sleep(0.5)
-
-    conn.close()
+    logging.info(f"本轮共处理 {total_fetched} 条事件，新增 {new_count} 条")
     return new_count
