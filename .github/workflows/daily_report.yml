@@ -93,7 +93,7 @@ jobs:
               # 如果缓存日期小于截止日期，则删除
               if [[ $key_date < $CUTOFF ]]; then
                 echo "删除旧缓存: $key (创建于 $created_at)"
-                gh api -X DELETE /repos/${{ github.repository }}/actions/caches/$key || echo "删除失败，可能已被删除"
+                gh cache delete "$key" || echo "删除失败，可能已被删除"
               else
                 echo "保留缓存: $key"
               fi
