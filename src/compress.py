@@ -12,12 +12,15 @@ class RunDataCompressor:
         "Dread": "dread",
     }
 
-    # 3.1.1 起同一份 Mod 同时支持 0.111 与 0.114。以后新增支持的游戏分支，往这个元组里加前缀即可。
-    DUAL_SUPPORT_SINCE = (3, 1, 1)
-    DUAL_SUPPORT_GAME_VERSIONS = ("0.111.", "0.114.")
+    MULTI_BRANCH_SUPPORT: tuple[tuple[tuple[int, int, int], tuple[str, ...]], ...] = (
+        ((3, 1, 3), ("0.111.", "0.115.")),
+        ((3, 1, 2), ("0.111.", "0.114.")),
+        ((3, 1, 1), ("0.111.", "0.114.")),
+    )
 
-    # (Mod 版本列表, 允许的游戏版本前缀, 是否精确匹配)；自上而下先匹配先得
-    VERSION_RULES = [
+    # 单分支时期的历史映射（逐版本列出，留作存档，一般不需要再改）
+    # (Mod 版本列表, 允许的游戏版本, 是否精确匹配)
+    LEGACY_VERSION_RULES = [
         (["3.0.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4", "3.0.5", "3.0.6", "3.0.7", "3.0.8", "3.0.9", "3.0.10", "3.0.11"], ["0.107.1"], True),
         (["3.0.4-beta"], ["0.108."], False),
         (["3.0.5-beta", "3.0.6-beta"], ["0.109."], False),
@@ -54,19 +57,25 @@ class RunDataCompressor:
     def _game_version_matches(game_version: str, accepted: tuple[str, ...], exact: bool) -> bool:
         if exact:
             return game_version in accepted
-        return any(game_version.startswith(prefix) for prefix in accepted)
+        for prefix in accepted:
+            if game_version.startswith(prefix):
+                return True
+            # 容忍不带小版本号的写法，例如 "0.115" 对上前缀 "0.115."
+            if prefix.endswith(".") and game_version == prefix.rstrip("."):
+                return True
+        return False
 
     @classmethod
     def _is_supported_pair(cls, lexninja2_version: str, game_version: str) -> bool:
-        for mod_versions, game_versions, exact in cls.VERSION_RULES:
+        parsed = parse_version(lexninja2_version)
+        if parsed is not None:
+            for since, game_versions in cls.MULTI_BRANCH_SUPPORT:
+                if parsed >= since:
+                    return cls._game_version_matches(game_version, game_versions, exact=False)
+        for mod_versions, game_versions, exact in cls.LEGACY_VERSION_RULES:
             if lexninja2_version in mod_versions:
                 return cls._game_version_matches(game_version, game_versions, exact)
-        parsed = parse_version(lexninja2_version)
-        if parsed is not None and parsed >= cls.DUAL_SUPPORT_SINCE:
-            return cls._game_version_matches(
-                game_version, cls.DUAL_SUPPORT_GAME_VERSIONS, exact=False
-            )
-        # 不在规则表里的版本不做限制
+        # 两张表都没有的版本不做限制：宁可留下可疑数据，也不要静默丢掉新版本的对局
         return True
 
     @staticmethod
