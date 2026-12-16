@@ -13,6 +13,7 @@ class RunDataCompressor:
     }
 
     MULTI_BRANCH_SUPPORT: tuple[tuple[tuple[int, int, int], tuple[str, ...]], ...] = (
+        ((3, 1, 4), ("0.111.", "0.115.")),
         ((3, 1, 3), ("0.111.", "0.115.")),
         ((3, 1, 2), ("0.111.", "0.114.")),
         ((3, 1, 1), ("0.111.", "0.114.")),
